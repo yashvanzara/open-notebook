@@ -1,8 +1,16 @@
+import re
 from datetime import datetime
-from typing import Any, ClassVar, Dict, List, Optional, Type, TypeVar, cast
+from typing import Any, ClassVar, Dict, List, Optional, Type, TypeVar, Union, cast
 
 from loguru import logger
-from pydantic import BaseModel, ValidationError, field_validator, model_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    ValidationError,
+    field_validator,
+    model_validator,
+)
+from pydantic_core import PydanticUndefined
 
 from open_notebook.database.repository import (
     ensure_record_id,
@@ -20,13 +28,49 @@ from open_notebook.exceptions import (
 )
 
 T = TypeVar("T", bound="ObjectModel")
+RecordT = TypeVar("RecordT", bound="RecordModel")
 
 
 class ObjectModel(BaseModel):
     id: Optional[str] = None
     table_name: ClassVar[str] = ""
+    nullable_fields: ClassVar[set[str]] = set()  # Fields that can be saved as None
     created: Optional[datetime] = None
     updated: Optional[datetime] = None
+
+    @classmethod
+    def _validate_order_by(cls, order_by: str) -> str:
+        """Validate and normalize an ORDER BY clause to prevent SurrealQL injection.
+
+        Supports: "field", "field direction", "field1 direction, field2 direction".
+        Any subclass that builds its own query around `order_by` (instead of
+        delegating to `get_all()`) must route through this so the allowlist
+        can't silently drift between call sites.
+        """
+        allowed_field_pattern = re.compile(r"^[a-z_][a-z0-9_]*$")
+        allowed_directions = {"asc", "desc"}
+
+        clauses = [c.strip() for c in order_by.split(",")]
+        validated_clauses = []
+        for clause in clauses:
+            parts = clause.strip().split()
+            if len(parts) == 1:
+                if not allowed_field_pattern.match(parts[0].lower()):
+                    raise InvalidInputError(f"Invalid order_by field: '{parts[0]}'")
+                validated_clauses.append(parts[0].lower())
+            elif len(parts) == 2:
+                if (
+                    not allowed_field_pattern.match(parts[0].lower())
+                    or parts[1].lower() not in allowed_directions
+                ):
+                    raise InvalidInputError(
+                        f"Invalid order_by clause: '{clause.strip()}'"
+                    )
+                validated_clauses.append(f"{parts[0].lower()} {parts[1].lower()}")
+            else:
+                raise InvalidInputError(f"Invalid order_by clause: '{clause.strip()}'")
+
+        return ", ".join(validated_clauses)
 
     @classmethod
     async def get_all(cls: Type[T], order_by=None) -> List[T]:
@@ -41,7 +85,8 @@ class ObjectModel(BaseModel):
                     "get_all() must be called from a specific model class"
                 )
             if order_by:
-                query = f"SELECT * FROM {table_name} ORDER BY {order_by}"
+                validated_order_by = cls._validate_order_by(order_by)
+                query = f"SELECT * FROM {table_name} ORDER BY {validated_order_by}"
             else:
                 query = f"SELECT * FROM {table_name}"
 
@@ -82,10 +127,15 @@ class ObjectModel(BaseModel):
                 return target_class(**result[0])
             else:
                 raise NotFoundError(f"{table_name} with id {id} not found")
+        except (NotFoundError, InvalidInputError):
+            raise
         except Exception as e:
+            # A database failure (connection, SurrealDB transaction conflict...)
+            # is not "not found": callers treat NotFoundError as permanent (404,
+            # no retry), so surface it as DatabaseOperationError instead.
             logger.error(f"Error fetching object with id {id}: {str(e)}")
             logger.exception(e)
-            raise NotFoundError(f"Object with id {id} not found - {str(e)}")
+            raise DatabaseOperationError(f"Failed to fetch object with id {id}") from e
 
     @classmethod
     def _get_class_by_table_name(cls, table_name: str) -> Optional[Type["ObjectModel"]]:
@@ -103,34 +153,20 @@ class ObjectModel(BaseModel):
                 return subclass
         return None
 
-    def needs_embedding(self) -> bool:
-        return False
-
-    def get_embedding_content(self) -> Optional[str]:
-        return None
-
     async def save(self) -> None:
-        from open_notebook.domain.models import model_manager
+        """
+        Save the model to the database.
 
+        Note: Embedding is no longer generated inline. Subclasses that need
+        embedding should override save() to submit the appropriate embed_*
+        command after calling super().save().
+        """
         try:
             self.model_validate(self.model_dump(), strict=True)
             data = self._prepare_save_data()
             data["updated"] = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
 
-            if self.needs_embedding():
-                embedding_content = self.get_embedding_content()
-                if embedding_content:
-                    EMBEDDING_MODEL = await model_manager.get_embedding_model()
-                    if not EMBEDDING_MODEL:
-                        logger.warning(
-                            "No embedding model found. Content will not be searchable."
-                        )
-                    data["embedding"] = (
-                        (await EMBEDDING_MODEL.aembed([embedding_content]))[0]
-                        if EMBEDDING_MODEL
-                        else []
-                    )
-
+            repo_result: Union[List[Dict[str, Any]], Dict[str, Any]]
             if self.id is None:
                 data["created"] = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
                 repo_result = await repo_create(self.__class__.table_name, data)
@@ -145,7 +181,11 @@ class ObjectModel(BaseModel):
                     self.__class__.table_name, self.id, data
                 )
             # Update the current instance with the result
-            for key, value in repo_result[0].items():
+            # repo_result is a list of dictionaries
+            result_list: List[Dict[str, Any]] = (
+                repo_result if isinstance(repo_result, list) else [repo_result]
+            )
+            for key, value in result_list[0].items():
                 if hasattr(self, key):
                     if isinstance(getattr(self, key), BaseModel):
                         setattr(self, key, type(getattr(self, key))(**value))
@@ -155,13 +195,20 @@ class ObjectModel(BaseModel):
         except ValidationError as e:
             logger.error(f"Validation failed: {e}")
             raise
+        except RuntimeError:
+            # Transaction conflicts should propagate for retry
+            raise
         except Exception as e:
             logger.error(f"Error saving record: {e}")
             raise DatabaseOperationError(e)
 
     def _prepare_save_data(self) -> Dict[str, Any]:
         data = self.model_dump()
-        return {key: value for key, value in data.items() if value is not None}
+        return {
+            key: value
+            for key, value in data.items()
+            if value is not None or key in self.__class__.nullable_fields
+        }
 
     async def delete(self) -> bool:
         if self.id is None:
@@ -200,18 +247,19 @@ class ObjectModel(BaseModel):
 
 
 class RecordModel(BaseModel):
+    model_config = ConfigDict(
+        validate_assignment=True,
+        arbitrary_types_allowed=True,
+        extra="allow",
+        from_attributes=True,
+        defer_build=True,
+    )
+
     record_id: ClassVar[str]
     auto_save: ClassVar[bool] = (
         False  # Default to False, can be overridden in subclasses
     )
     _instances: ClassVar[Dict[str, "RecordModel"]] = {}  # Store instances by record_id
-
-    class Config:
-        validate_assignment = True
-        arbitrary_types_allowed = True
-        extra = "allow"
-        from_attributes = True
-        defer_build = True
 
     def __new__(cls, **kwargs):
         # If an instance already exists for this record_id, return it
@@ -241,13 +289,22 @@ class RecordModel(BaseModel):
             object.__setattr__(self, "_initialized", True)
             object.__setattr__(self, "_db_loaded", False)
 
-    async def _load_from_db(self):
-        """Load data from database if not already loaded"""
-        if not getattr(self, "_db_loaded", False):
+    async def _load_from_db(self, force_reload: bool = False):
+        """Load data from database if not already loaded or when forced."""
+        if force_reload or not getattr(self, "_db_loaded", False):
             result = await repo_query(
                 "SELECT * FROM ONLY $record_id",
                 {"record_id": ensure_record_id(self.record_id)},
             )
+
+            # Reset to defaults only once the query has succeeded, so a failed
+            # reload keeps the values already in memory. No await sits between
+            # the reset and the assignments below.
+            if force_reload:
+                for field_name, field_info in type(self).model_fields.items():
+                    default = field_info.get_default(call_default_factory=True)
+                    if default is not PydanticUndefined:
+                        object.__setattr__(self, field_name, default)
 
             # Handle case where record doesn't exist yet
             if result:
@@ -267,10 +324,10 @@ class RecordModel(BaseModel):
             object.__setattr__(self, "_db_loaded", True)
 
     @classmethod
-    async def get_instance(cls) -> "RecordModel":
-        """Get or create the singleton instance and load from DB"""
+    async def get_instance(cls: Type[RecordT], force_reload: bool = False) -> RecordT:
+        """Get or create the singleton instance and load it from the DB."""
         instance = cls()
-        await instance._load_from_db()
+        await instance._load_from_db(force_reload=force_reload)
         return instance
 
     @model_validator(mode="after")

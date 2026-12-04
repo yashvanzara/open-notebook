@@ -1,12 +1,11 @@
 .env
 prompts/patterns/user/
-notebooks/
+/notebooks/
 data/
 .uploads/
 sqlite-db/
 surreal-data/
 docker.env
-!setup_guide/docker.env
 notebook_data/
 # Python-specific
 *.py[cod]
@@ -23,8 +22,8 @@ dist/
 downloads/
 eggs/
 .eggs/
-lib/
-lib64/
+/lib/
+/lib64/
 parts/
 sdist/
 var/
@@ -122,4 +121,40 @@ desktop.ini
 
 .quarentena
 
+claude-logs/
+.claude/sessions
 **/claude-logs
+
+
+docs/custom_gpt
+doc_exports/
+
+specs/
+# .claude: personal state stays local; skills and agents are shared project tooling
+.claude/*
+!.claude/skills
+!.claude/agents
+.sisyphus
+
+.playwright-mcp/
+
+
+
+*.local.yml
+**/*.local.md
+.harness/
+
+.mcp.json
+
+# Local Docker Compose override (auto-merged by `docker compose up`).
+# Use it for host-specific tweaks like re-exposing the SurrealDB port;
+# see docker-compose.override.yml.example.
+docker-compose.override.yml
+
+# Local QA/debug artifacts
+screenshot-*.png
+history.txt
+
+# oss-maintainer local state
+.maintainer/profile.local.toml
+.maintainer/state/

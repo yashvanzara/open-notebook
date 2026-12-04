@@ -3,7 +3,19 @@ from typing import Any, Dict, List, Optional
 from loguru import logger
 from surreal_commands import get_command_status, submit_command
 
-from api.models import ErrorResponse
+from open_notebook.exceptions import InvalidInputError
+
+
+def _contains_nul_byte(value: Any) -> bool:
+    if isinstance(value, str):
+        return "\x00" in value
+    if isinstance(value, dict):
+        return any(
+            _contains_nul_byte(k) or _contains_nul_byte(v) for k, v in value.items()
+        )
+    if isinstance(value, (list, tuple)):
+        return any(_contains_nul_byte(v) for v in value)
+    return False
 
 
 class CommandService:
@@ -26,14 +38,25 @@ class CommandService:
                 logger.error(f"Failed to import command modules: {import_err}")
                 raise ValueError("Command modules not available")
 
+            # submit_command writes the row before SurrealDB rejects a NUL
+            # byte, and never returns its id; the row then breaks the
+            # worker's queue query (#1558).
+            if _contains_nul_byte(command_args):
+                raise InvalidInputError(
+                    "Command input contains a NUL byte (\\x00), "
+                    "which the database can't store"
+                )
+
             # surreal-commands expects: submit_command(app_name, command_name, args)
             cmd_id = submit_command(
                 module_name,  # This is actually the app name (e.g., "open_notebook")
-                command_name,  # Command name (e.g., "process_text")
+                command_name,  # Command name (e.g., "generate_podcast")
                 command_args,  # Input data
             )
             # Convert RecordID to string if needed
-            cmd_id_str = str(cmd_id) if cmd_id else None
+            if not cmd_id:
+                raise ValueError("Failed to get cmd_id from submit_command")
+            cmd_id_str = str(cmd_id)
             logger.info(
                 f"Submitted command job: {cmd_id_str} for {module_name}.{command_name}"
             )

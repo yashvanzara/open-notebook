@@ -5,8 +5,11 @@ from loguru import logger
 from pydantic import BaseModel
 from surreal_commands import get_command_status, submit_command
 
+from commands.podcast_commands import pick_voice_model
+from open_notebook.ai.models import DefaultModels
 from open_notebook.domain.notebook import Notebook
-from open_notebook.domain.podcast import EpisodeProfile, PodcastEpisode, SpeakerProfile
+from open_notebook.exceptions import InvalidInputError, OpenNotebookError
+from open_notebook.podcasts.models import EpisodeProfile, PodcastEpisode, SpeakerProfile
 
 
 class PodcastGenerationRequest(BaseModel):
@@ -49,10 +52,38 @@ class PodcastService:
             if not episode_profile:
                 raise ValueError(f"Episode profile '{episode_profile_name}' not found")
 
-            # Validate speaker profile exists
-            speaker_profile = await SpeakerProfile.get_by_name(speaker_profile_name)
+            # Resolve the user-facing speaker profile name to a record ID at
+            # the API boundary (#630) - everything downstream works with IDs.
+            speaker_profile = await SpeakerProfile.resolve(speaker_profile_name)
             if not speaker_profile:
                 raise ValueError(f"Speaker profile '{speaker_profile_name}' not found")
+
+            # Reject incomplete profiles here: the worker would fail before
+            # creating the episode, so nothing would show in the list (#1400).
+            for profile, label, value in (
+                (episode_profile, "outline model", episode_profile.outline_llm),
+                (episode_profile, "transcript model", episode_profile.transcript_llm),
+            ):
+                # A speaker profile without a voice model falls back to the Default
+                # Text-to-Speech Model (#1467), so reject it only when neither is set.
+                if not speaker_profile.voice_model:
+                    defaults = await DefaultModels.get_instance()
+                    try:
+                        pick_voice_model(
+                            speaker_profile.name,
+                            speaker_profile.voice_model,
+                            defaults.default_text_to_speech_model,
+                        )
+                    except ValueError as e:
+                        raise InvalidInputError(str(e)) from e
+
+                if not value:
+                    kind = "Episode" if profile is episode_profile else "Speaker"
+                    article = "an" if label[0] in "aeiou" else "a"
+                    raise InvalidInputError(
+                        f"{kind} profile '{profile.name}' has no {label} "
+                        f"configured. Please update the profile to select {article} {label}."
+                    )
 
             # Get content from notebook if not provided directly
             if not content and notebook_id:
@@ -75,10 +106,10 @@ class PodcastService:
                     "Content is required - provide either content or notebook_id"
                 )
 
-            # Prepare command arguments
+            # Prepare command arguments (speaker profile as record ID)
             command_args = {
                 "episode_profile": episode_profile_name,
-                "speaker_profile": speaker_profile_name,
+                "speaker_profile": str(speaker_profile.id),
                 "episode_name": episode_name,
                 "content": str(content),
                 "briefing_suffix": briefing_suffix,
@@ -96,17 +127,21 @@ class PodcastService:
             job_id = submit_command("open_notebook", "generate_podcast", command_args)
 
             # Convert RecordID to string if needed
-            job_id_str = str(job_id) if job_id else None
+            if not job_id:
+                raise ValueError("Failed to get job_id from submit_command")
+            job_id_str = str(job_id)
             logger.info(
                 f"Submitted podcast generation job: {job_id_str} for episode '{episode_name}'"
             )
             return job_id_str
 
+        except OpenNotebookError:
+            raise
         except Exception as e:
             logger.error(f"Failed to submit podcast generation job: {e}")
             raise HTTPException(
                 status_code=500,
-                detail=f"Failed to submit podcast generation job: {str(e)}",
+                detail="Failed to submit podcast generation job",
             )
 
     @staticmethod
@@ -131,9 +166,7 @@ class PodcastService:
             }
         except Exception as e:
             logger.error(f"Failed to get podcast job status: {e}")
-            raise HTTPException(
-                status_code=500, detail=f"Failed to get job status: {str(e)}"
-            )
+            raise HTTPException(status_code=500, detail="Failed to get job status")
 
     @staticmethod
     async def list_episodes() -> list:
@@ -143,9 +176,7 @@ class PodcastService:
             return episodes
         except Exception as e:
             logger.error(f"Failed to list podcast episodes: {e}")
-            raise HTTPException(
-                status_code=500, detail=f"Failed to list episodes: {str(e)}"
-            )
+            raise HTTPException(status_code=500, detail="Failed to list episodes")
 
     @staticmethod
     async def get_episode(episode_id: str) -> PodcastEpisode:
@@ -155,7 +186,7 @@ class PodcastService:
             return episode
         except Exception as e:
             logger.error(f"Failed to get podcast episode {episode_id}: {e}")
-            raise HTTPException(status_code=404, detail=f"Episode not found: {str(e)}")
+            raise HTTPException(status_code=404, detail="Episode not found")
 
 
 class DefaultProfiles:

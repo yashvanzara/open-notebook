@@ -1,11 +1,13 @@
-from typing import Optional
-
 from fastapi import APIRouter, HTTPException
 from loguru import logger
 
 from api.models import NoteResponse, SaveAsNoteRequest, SourceInsightResponse
-from open_notebook.domain.notebook import Note, SourceInsight
-from open_notebook.exceptions import DatabaseOperationError, InvalidInputError
+from open_notebook.domain.notebook import SourceInsight
+from open_notebook.exceptions import (
+    InvalidInputError,
+    NotFoundError,
+    OpenNotebookError,
+)
 
 router = APIRouter()
 
@@ -17,23 +19,25 @@ async def get_insight(insight_id: str):
         insight = await SourceInsight.get(insight_id)
         if not insight:
             raise HTTPException(status_code=404, detail="Insight not found")
-        
+
         # Get source ID from the insight relationship
         source = await insight.get_source()
-        
+
         return SourceInsightResponse(
-            id=insight.id,
-            source_id=source.id,
+            id=insight.id or "",
+            source_id=source.id or "",
             insight_type=insight.insight_type,
             content=insight.content,
-            created=str(insight.created),
-            updated=str(insight.updated),
+            created=insight.created.isoformat() if insight.created else None,
+            updated=insight.updated.isoformat() if insight.updated else None,
         )
     except HTTPException:
         raise
+    except OpenNotebookError:
+        raise
     except Exception as e:
         logger.error(f"Error fetching insight {insight_id}: {str(e)}")
-        raise HTTPException(status_code=500, detail=f"Error fetching insight: {str(e)}")
+        raise HTTPException(status_code=500, detail="Error fetching insight")
 
 
 @router.delete("/insights/{insight_id}")
@@ -43,15 +47,17 @@ async def delete_insight(insight_id: str):
         insight = await SourceInsight.get(insight_id)
         if not insight:
             raise HTTPException(status_code=404, detail="Insight not found")
-        
+
         await insight.delete()
-        
+
         return {"message": "Insight deleted successfully"}
     except HTTPException:
         raise
+    except OpenNotebookError:
+        raise
     except Exception as e:
         logger.error(f"Error deleting insight {insight_id}: {str(e)}")
-        raise HTTPException(status_code=500, detail=f"Error deleting insight: {str(e)}")
+        raise HTTPException(status_code=500, detail="Error deleting insight")
 
 
 @router.post("/insights/{insight_id}/save-as-note", response_model=NoteResponse)
@@ -61,12 +67,12 @@ async def save_insight_as_note(insight_id: str, request: SaveAsNoteRequest):
         insight = await SourceInsight.get(insight_id)
         if not insight:
             raise HTTPException(status_code=404, detail="Insight not found")
-        
+
         # Use the existing save_as_note method from the domain model
         note = await insight.save_as_note(request.notebook_id)
-        
+
         return NoteResponse(
-            id=note.id,
+            id=note.id or "",
             title=note.title,
             content=note.content,
             note_type=note.note_type,
@@ -75,8 +81,12 @@ async def save_insight_as_note(insight_id: str, request: SaveAsNoteRequest):
         )
     except HTTPException:
         raise
+    except NotFoundError:
+        raise HTTPException(status_code=404, detail="Notebook not found")
     except InvalidInputError as e:
         raise HTTPException(status_code=400, detail=str(e))
+    except OpenNotebookError:
+        raise
     except Exception as e:
         logger.error(f"Error saving insight {insight_id} as note: {str(e)}")
-        raise HTTPException(status_code=500, detail=f"Error saving insight as note: {str(e)}")
+        raise HTTPException(status_code=500, detail="Error saving insight as note")
